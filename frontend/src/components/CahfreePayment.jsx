@@ -1,6 +1,7 @@
-import React from 'react'
+import React from "react";
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
+import { load } from "@cashfreepayments/cashfree-js";
 import axios from "axios";
 
 const getApiUrl = () => {
@@ -35,10 +36,10 @@ export default function CahfreePayment() {
   // ── Effect: read URL params or fall back to server autofill ──
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
-    const urlAmount  = urlParams.get("amount");
-    const urlName    = urlParams.get("name");
-    const urlPhone   = urlParams.get("phone");
-    const urlEmail   = urlParams.get("email");
+    const urlAmount = urlParams.get("amount");
+    const urlName = urlParams.get("name");
+    const urlPhone = urlParams.get("phone");
+    const urlEmail = urlParams.get("email");
     const autoSubmit = urlParams.get("auto") === "1";
 
     if (urlName || urlPhone || urlEmail || urlAmount) {
@@ -46,18 +47,18 @@ export default function CahfreePayment() {
       if (autoSubmit && urlAmount && urlName && urlPhone && urlEmail) {
         handlePaymentDirect({
           amount: urlAmount,
-          name:   urlName,
-          phone:  urlPhone,
-          email:  urlEmail,
+          name: urlName,
+          phone: urlPhone,
+          email: urlEmail,
         });
         return;
       }
       // No auto — just fill the form
       setFormData({
         amount: urlAmount || "",
-        name:   urlName   || "",
-        phone:  urlPhone  || "",
-        email:  urlEmail  || "",
+        name: urlName || "",
+        phone: urlPhone || "",
+        email: urlEmail || "",
       });
       return;
     }
@@ -149,45 +150,46 @@ export default function CahfreePayment() {
     setErrors((prev) => ({ ...prev, [name]: "" }));
   };
 
-
   // Called programmatically (auto=1) — no event object
   const handlePaymentDirect = async (data) => {
     setGeneralError("");
     setLoading(true);
     try {
       const orderId = "order_" + Date.now();
-      const apiUrl  = getApiUrl();
+      const apiUrl = getApiUrl();
       const response = await axios.post(
-        `${apiUrl}/api/airpay/create-payment-direct-airpay`,
+        `${apiUrl}/api/cashfree/create-payment-direct-cashfree`,
         {
-          amount:   Number.parseFloat(data.amount),
-          name:     data.name,
-          email:    data.email,
-          phone:    data.phone,
+          amount: Number.parseFloat(data.amount),
+          name: data.name,
+          email: data.email,
+          phone: data.phone,
           order_id: orderId,
         },
       );
-      if (response.data.success && response.data.paymentUrl) {
-        const form = document.createElement("form");
-        form.method = "POST";
-        form.action = response.data.paymentUrl;
-        for (const [key, value] of Object.entries(response.data.paymentData)) {
-          const input = document.createElement("input");
-          input.type  = "hidden";
-          input.name  = key;
-          input.value = value;
-          form.appendChild(input);
-        }
-        document.body.appendChild(form);
-        form.submit();
-      } else {
-        setGeneralError("Failed to initiate payment.");
-        setLoading(false);
-      }
     } catch (error) {
-      console.error("Airpay auto-payment error:", error);
+      console.error("Cashfree auto-payment error:", error);
       setGeneralError("Failed to initiate payment.");
       setLoading(false);
+    }
+  };
+
+  const handleCashfreePayment = async (payment_session_id) => {
+    const cashfree = await load({ mode: "production" });
+
+    await cashfree.checkout({
+      paymentSessionId: payment_session_id,
+      redirectTarget: "_self",
+    });
+
+    // Note: For Cashfree, you'll need to handle the success callback on your return URL
+    // and mark the data as processed there
+    if (autofillDataId) {
+      await fetch(`${import.meta.env.VITE_BACKEND_API}/mark-data-processed`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dataId: autofillDataId }),
+      });
     }
   };
 
@@ -195,55 +197,54 @@ export default function CahfreePayment() {
     e.preventDefault();
     setGeneralError("");
 
-    if (!formData.name || !formData.phone || !formData.email) {
-      setGeneralError("User data not loaded. Please refresh the page.");
-      return;
-    }
-
-    if (!validateForm()) {
-      return;
-    }
+    if (!validateForm()) return;
 
     setLoading(true);
 
     try {
       const orderId = "order_" + Date.now();
-      const apiUrl = getApiUrl();
+      //   const apiUrl = getApiUrl();
 
-      const response = await axios.post(
-        `${apiUrl}/api/cashfree/create-payment-direct-cashfree`,
+      //   const response = await axios.post(
+      //     `${apiUrl}/api/cashfree/create-payment-direct-cashfree`,
+      //     {
+      //       amount: Number.parseFloat(formData.amount),
+      //       name: formData.name,
+      //       email: formData.email,
+      //       phone: formData.phone,
+      //       order_id: orderId,
+      //     },
+      //   );
+
+      const res = await fetch(
+        `${import.meta.env.VITE_BACKEND_API}/api/cashfree/create-payment-direct-cashfree`,
         {
-          amount: Number.parseFloat(formData.amount),
-          name: formData.name,
-          email: formData.email,
-          phone: formData.phone,
-          order_id: orderId,
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            order_id: orderId,
+            amount: Number.parseFloat(formData.amount),
+            name: formData.name,
+            phone: formData.phone,
+            email: formData.email,
+          }),
         },
       );
 
-      if (response.data.success && response.data.paymentUrl) {
-        const form = document.createElement("form");
-        form.method = "POST";
-        form.action = response.data.paymentUrl;
-
-        const paymentData = response.data.paymentData;
-
-        for (const [key, value] of Object.entries(paymentData)) {
-          const input = document.createElement("input");
-          input.type = "hidden";
-          input.name = key;
-          input.value = value;
-          form.appendChild(input);
-        }
-
-        document.body.appendChild(form);
-        form.submit();
-      } else {
-        setGeneralError("Failed to initiate payment.");
-        setLoading(false);
+      if (!res.ok) {
+        throw new Error("Failed to create Cashfree order");
       }
+
+      const data = await res.json();
+      const { payment_session_id } = data;
+
+      if (!payment_session_id) {
+        throw new Error("No payment_session_id received");
+      }
+
+      await handleCashfreePayment(payment_session_id);
     } catch (error) {
-      console.error("Airpay payment error:", error);
+      console.error("Cashfree error:", error);
       setGeneralError("Failed to initiate payment.");
       setLoading(false);
     }
@@ -254,13 +255,33 @@ export default function CahfreePayment() {
       <div className="min-h-screen bg-gray-100 flex items-center justify-center p-4">
         <div className="bg-white p-8 rounded-lg shadow-lg w-full max-w-md text-center">
           <div className="flex justify-center mb-5">
-            <svg className="animate-spin h-10 w-10 text-blue-600" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
-              <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" />
-              <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z" />
+            <svg
+              className="animate-spin h-10 w-10 text-blue-600"
+              xmlns="http://www.w3.org/2000/svg"
+              fill="none"
+              viewBox="0 0 24 24"
+            >
+              <circle
+                className="opacity-25"
+                cx="12"
+                cy="12"
+                r="10"
+                stroke="currentColor"
+                strokeWidth="4"
+              />
+              <path
+                className="opacity-75"
+                fill="currentColor"
+                d="M4 12a8 8 0 018-8v8H4z"
+              />
             </svg>
           </div>
-          <p className="text-gray-700 font-medium text-lg">Redirecting to payment…</p>
-          <p className="text-gray-400 text-sm mt-1">Please do not close this window.</p>
+          <p className="text-gray-700 font-medium text-lg">
+            Redirecting to payment…
+          </p>
+          <p className="text-gray-400 text-sm mt-1">
+            Please do not close this window.
+          </p>
         </div>
       </div>
     );
@@ -308,7 +329,7 @@ export default function CahfreePayment() {
               </p>
             )}
           </div>
-          
+
           <button
             onClick={handlePayment}
             disabled={loading}

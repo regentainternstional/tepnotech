@@ -156,7 +156,7 @@ app.post("/create-order", async (req, res) => {
 
 app.post("/api/cashfree/create-payment-direct-cashfree", async (req, res) => {
   const { order_id, amount, name, phone, email } = req.body;
-  console.log("test 1: ", order_id, amount, name, phone, email);
+  console.log("--1--: ", order_id, amount, name, phone, email);
   try {
     const response = await axios.post(
       "https://api.cashfree.com/pg/orders",
@@ -180,7 +180,6 @@ app.post("/api/cashfree/create-payment-direct-cashfree", async (req, res) => {
         },
       },
     );
-    console.log("test 2 ")
 
     await Payment.create({
       orderId: order_id,
@@ -192,7 +191,7 @@ app.post("/api/cashfree/create-payment-direct-cashfree", async (req, res) => {
       paymentSessionId: response.data.payment_session_id,
       status: "initiated",
     });
-console.log("test 3 ")
+
     res.json(response.data);
   } catch (err) {
     console.error(err.response?.data || err.message);
