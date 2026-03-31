@@ -24,6 +24,7 @@ import AdminUploads from "./components/AdminUploads";
 import TermsAndConditions from "./components/TermsAndConditions";
 import RefundPolicy from "./components/RefundPolicy";
 import Privacy from "./components/Privacy";
+import CahfreePayment from "./components/CahfreePayment";
 function App() {
   return (
     <>
@@ -45,6 +46,7 @@ function App() {
           <Route path="/blogs" element={<Blogs/>} /> */}
           <Route path="/contact" element={<ContactUs />} />
           <Route path="/payment/:service" element={<PaymentPage />} />
+          <Route path="/cashfree-payment" element={<CahfreePayment />} />
           <Route path="/admin/login" element={<AdminLogin />} />
           <Route path="/terms" element={<TermsAndConditions />} />
           <Route path="/refund-policy" element={<RefundPolicy />} />

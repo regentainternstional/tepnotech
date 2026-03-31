@@ -21,7 +21,7 @@ app.use(
     methods: ["GET", "POST", "PUT", "DELETE", "OPTIONS"],
     allowedHeaders: ["Content-Type", "Authorization"],
     credentials: true,
-  })
+  }),
 );
 
 app.use(express.json());
@@ -133,7 +133,7 @@ app.post("/create-order", async (req, res) => {
           "x-api-version": "2022-09-01",
           "Content-Type": "application/json",
         },
-      }
+      },
     );
 
     await Payment.create({
@@ -147,6 +147,52 @@ app.post("/create-order", async (req, res) => {
       status: "initiated",
     });
 
+    res.json(response.data);
+  } catch (err) {
+    console.error(err.response?.data || err.message);
+    res.status(500).json({ error: "Failed to create order" });
+  }
+});
+
+app.post("/api/cashfree/create-payment-direct-cashfree", async (req, res) => {
+  const { order_id, amount, name, phone, email } = req.body;
+  console.log("test 1: ", order_id, amount, name, phone, email);
+  try {
+    const response = await axios.post(
+      "https://api.cashfree.com/pg/orders",
+      {
+        order_id,
+        order_amount: amount,
+        order_currency: "INR",
+        customer_details: {
+          customer_id: order_id,
+          customer_name: name,
+          customer_email: email || "",
+          customer_phone: phone || "",
+        },
+      },
+      {
+        headers: {
+          "x-client-id": process.env.CASHFREE_APP_ID,
+          "x-client-secret": process.env.CASHFREE_SECRET_KEY,
+          "x-api-version": "2022-09-01",
+          "Content-Type": "application/json",
+        },
+      },
+    );
+    console.log("test 2 ")
+
+    await Payment.create({
+      orderId: order_id,
+      gateway: "cashfree",
+      amount: amount,
+      customerName: name,
+      customerEmail: email,
+      customerPhone: phone,
+      paymentSessionId: response.data.payment_session_id,
+      status: "initiated",
+    });
+console.log("test 3 ")
     res.json(response.data);
   } catch (err) {
     console.error(err.response?.data || err.message);
@@ -208,7 +254,7 @@ app.post("/verify-razorpay-payment", async (req, res) => {
       // Update payment status in database
       await Payment.findOneAndUpdate(
         { razorpayOrderId: razorpay_order_id },
-        { status: "SUCCESS", updatedAt: Date.now() }
+        { status: "SUCCESS", updatedAt: Date.now() },
       );
 
       res.json({ success: true, message: "Payment verified successfully" });
@@ -278,7 +324,7 @@ app.post("/upload-csv", upload.single("csvFile"), async (req, res) => {
 
       if (!record.phone || !/^\d{10}$/.test(record.phone.trim())) {
         errors.push(
-          `Row ${rowNumber}: Invalid phone number (must be 10 digits)`
+          `Row ${rowNumber}: Invalid phone number (must be 10 digits)`,
         );
         return;
       }
@@ -402,5 +448,5 @@ app.delete("/uploaded-data/:id", async (req, res) => {
 });
 
 app.listen(process.env.PORT, () =>
-  console.log(`Backend running on port ${process.env.PORT || 5000}`)
+  console.log(`Backend running on port ${process.env.PORT || 5000}`),
 );
