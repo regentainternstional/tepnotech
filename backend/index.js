@@ -6,9 +6,11 @@ import mongoose from "mongoose";
 import Razorpay from "razorpay";
 import multer from "multer";
 import { parse } from "csv-parse/sync";
+import crypto from "crypto";
 
 dotenv.config();
 const app = express();
+app.set("trust proxy", true);
 app.use(
   cors({
     origin: [
@@ -24,7 +26,13 @@ app.use(
   }),
 );
 
-app.use(express.json());
+app.use(
+  express.json({
+    verify: (req, res, buf) => {
+      req.rawBody = buf.toString("utf8");
+    },
+  }),
+);
 
 const storage = multer.memoryStorage();
 const upload = multer({
@@ -54,6 +62,11 @@ const paymentSchema = new mongoose.Schema({
   status: { type: String, default: "initiated" },
   paymentSessionId: String,
   razorpayOrderId: String,
+  cfPaymentId: String,
+  gatewayOrderStatus: String,
+  paymentMethod: String,
+  paymentMessage: String,
+  webhookReceivedAt: Date,
   createdAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now },
 });
@@ -83,6 +96,128 @@ const razorpay = new Razorpay({
   key_secret: process.env.RAZORPAY_KEY_SECRET,
 });
 
+const CASHFREE_API_BASE = process.env.CASHFREE_API_BASE || "https://api.cashfree.com";
+const CASHFREE_API_VERSION = "2022-09-01";
+
+function getCashfreeHeaders() {
+  return {
+    "x-client-id": process.env.CASHFREE_APP_ID,
+    "x-client-secret": process.env.CASHFREE_SECRET_KEY,
+    "x-api-version": CASHFREE_API_VERSION,
+    "Content-Type": "application/json",
+  };
+}
+
+function normalizeCashfreeStatus(status = "") {
+  const normalizedStatus = String(status).toUpperCase();
+
+  if (["SUCCESS", "PAID"].includes(normalizedStatus)) {
+    return "SUCCESS";
+  }
+
+  if (["FAILED", "FAILURE", "CANCELLED", "USER_DROPPED", "EXPIRED"].includes(normalizedStatus)) {
+    return normalizedStatus === "FAILURE" ? "FAILED" : normalizedStatus;
+  }
+
+  if (["ACTIVE", "PENDING", "NOT_ATTEMPTED", "INITIALIZED"].includes(normalizedStatus)) {
+    return "initiated";
+  }
+
+  return normalizedStatus || "initiated";
+}
+
+function getBackendBaseUrl(req) {
+  if (process.env.BACKEND_URL) {
+    return process.env.BACKEND_URL.replace(/\/$/, "");
+  }
+
+  const protocol = req.get("x-forwarded-proto") || req.protocol;
+  return `${protocol}://${req.get("host")}`;
+}
+
+function getFrontendBaseUrl(req) {
+  if (process.env.FRONTEND_URL) {
+    return process.env.FRONTEND_URL.replace(/\/$/, "");
+  }
+
+  const origin = req.get("origin");
+  if (origin) {
+    return origin.replace(/\/$/, "");
+  }
+
+  return getBackendBaseUrl(req);
+}
+
+function buildCashfreeReturnUrl(req, returnPath, orderId, autofillDataId) {
+  const safeReturnPath =
+    typeof returnPath === "string" && returnPath.startsWith("/") ? returnPath : "/";
+  const frontendBaseUrl = getFrontendBaseUrl(req);
+  const returnUrl = new URL(`${frontendBaseUrl}${safeReturnPath}`);
+
+  returnUrl.searchParams.set("cashfree_order_id", orderId);
+  if (autofillDataId) {
+    returnUrl.searchParams.set("dataId", autofillDataId);
+  }
+
+  return returnUrl.toString();
+}
+
+function extractCashfreeWebhookData(payload = {}) {
+  const order = payload.data?.order || payload.order || {};
+  const payment = payload.data?.payment || payload.payment || {};
+
+  return {
+    orderId: order.order_id || payment.order_id || payload.order_id,
+    orderStatus: order.order_status,
+    paymentStatus: payment.payment_status || payload.payment_status,
+    cfPaymentId: payment.cf_payment_id || payload.cf_payment_id,
+    paymentMethod: payment.payment_group || payment.payment_method,
+    paymentMessage: payment.payment_message || payment.payment_status_description,
+  };
+}
+
+async function createCashfreeOrder(req, orderDetails) {
+  const { order_id, amount, name, phone, email, returnPath, autofillDataId } = orderDetails;
+  const notifyUrl = `${getBackendBaseUrl(req)}/api/cashfree/webhook`;
+  const returnUrl = buildCashfreeReturnUrl(req, returnPath, order_id, autofillDataId);
+
+  const response = await axios.post(
+    `${CASHFREE_API_BASE}/pg/orders`,
+    {
+      order_id,
+      order_amount: amount,
+      order_currency: "INR",
+      customer_details: {
+        customer_id: order_id,
+        customer_name: name,
+        customer_email: email || "",
+        customer_phone: phone || "",
+      },
+      order_meta: {
+        notify_url: notifyUrl,
+        return_url: returnUrl,
+      },
+    },
+    {
+      headers: getCashfreeHeaders(),
+    },
+  );
+
+  await Payment.create({
+    orderId: order_id,
+    gateway: "cashfree",
+    amount,
+    customerName: name,
+    customerEmail: email,
+    customerPhone: phone,
+    paymentSessionId: response.data.payment_session_id,
+    gatewayOrderStatus: response.data.order_status,
+    status: "initiated",
+  });
+
+  return response.data;
+}
+
 async function getNextGateway() {
   let counter = await GatewayCounter.findOne();
 
@@ -110,44 +245,19 @@ app.post("/get-gateway", async (req, res) => {
 });
 
 app.post("/create-order", async (req, res) => {
-  const { order_id, amount, name, phone, email } = req.body;
+  const { order_id, amount, name, phone, email, returnPath, autofillDataId } = req.body;
 
   try {
-    const response = await axios.post(
-      "https://api.cashfree.com/pg/orders",
-      {
-        order_id,
-        order_amount: amount,
-        order_currency: "INR",
-        customer_details: {
-          customer_id: order_id,
-          customer_name: name,
-          customer_email: email || "",
-          customer_phone: phone || "",
-        },
-      },
-      {
-        headers: {
-          "x-client-id": process.env.CASHFREE_APP_ID,
-          "x-client-secret": process.env.CASHFREE_SECRET_KEY,
-          "x-api-version": "2022-09-01",
-          "Content-Type": "application/json",
-        },
-      },
-    );
-
-    await Payment.create({
-      orderId: order_id,
-      gateway: "cashfree",
-      amount: amount,
-      customerName: name,
-      customerEmail: email,
-      customerPhone: phone,
-      paymentSessionId: response.data.payment_session_id,
-      status: "initiated",
+    const data = await createCashfreeOrder(req, {
+      order_id,
+      amount,
+      name,
+      phone,
+      email,
+      returnPath,
+      autofillDataId,
     });
-
-    res.json(response.data);
+    res.json(data);
   } catch (err) {
     console.error(err.response?.data || err.message);
     res.status(500).json({ error: "Failed to create order" });
@@ -155,47 +265,122 @@ app.post("/create-order", async (req, res) => {
 });
 
 app.post("/api/cashfree/create-payment-direct-cashfree", async (req, res) => {
-  const { order_id, amount, name, phone, email } = req.body;
-  console.log("--1--: ", order_id, amount, name, phone, email);
+  const { order_id, amount, name, phone, email, returnPath, autofillDataId } = req.body;
   try {
-    const response = await axios.post(
-      "https://api.cashfree.com/pg/orders",
-      {
-        order_id,
-        order_amount: amount,
-        order_currency: "INR",
-        customer_details: {
-          customer_id: order_id,
-          customer_name: name,
-          customer_email: email || "",
-          customer_phone: phone || "",
-        },
-      },
-      {
-        headers: {
-          "x-client-id": process.env.CASHFREE_APP_ID,
-          "x-client-secret": process.env.CASHFREE_SECRET_KEY,
-          "x-api-version": "2022-09-01",
-          "Content-Type": "application/json",
-        },
-      },
-    );
-
-    await Payment.create({
-      orderId: order_id,
-      gateway: "cashfree",
-      amount: amount,
-      customerName: name,
-      customerEmail: email,
-      customerPhone: phone,
-      paymentSessionId: response.data.payment_session_id,
-      status: "initiated",
+    const data = await createCashfreeOrder(req, {
+      order_id,
+      amount,
+      name,
+      phone,
+      email,
+      returnPath,
+      autofillDataId,
     });
-
-    res.json(response.data);
+    res.json(data);
   } catch (err) {
     console.error(err.response?.data || err.message);
     res.status(500).json({ error: "Failed to create order" });
+  }
+});
+
+app.post("/api/cashfree/webhook", async (req, res) => {
+  try {
+    const signature = req.headers["x-webhook-signature"];
+    const timestamp = req.headers["x-webhook-timestamp"];
+
+    if (!signature || !timestamp || !req.rawBody) {
+      return res.status(400).json({ error: "Missing webhook verification data" });
+    }
+
+    const signedPayload = `${timestamp}${req.rawBody}`;
+    const expectedSignature = crypto
+      .createHmac("sha256", process.env.CASHFREE_SECRET_KEY)
+      .update(signedPayload)
+      .digest("base64");
+
+    if (expectedSignature !== signature) {
+      return res.status(401).json({ error: "Invalid webhook signature" });
+    }
+
+    const webhookData = extractCashfreeWebhookData(req.body);
+
+    if (!webhookData.orderId) {
+      return res.status(400).json({ error: "Missing Cashfree order id" });
+    }
+
+    await Payment.findOneAndUpdate(
+      { orderId: webhookData.orderId },
+      {
+        status: normalizeCashfreeStatus(webhookData.paymentStatus || webhookData.orderStatus),
+        gatewayOrderStatus: webhookData.orderStatus,
+        cfPaymentId: webhookData.cfPaymentId,
+        paymentMethod: webhookData.paymentMethod,
+        paymentMessage: webhookData.paymentMessage,
+        webhookReceivedAt: new Date(),
+        updatedAt: Date.now(),
+      },
+    );
+
+    res.status(200).json({ success: true });
+  } catch (err) {
+    console.error("Cashfree webhook error:", err.response?.data || err.message || err);
+    res.status(500).json({ error: "Failed to process Cashfree webhook" });
+  }
+});
+
+app.get("/api/cashfree/payment-status/:orderId", async (req, res) => {
+  const { orderId } = req.params;
+
+  try {
+    const payment = await Payment.findOne({ orderId });
+
+    if (!payment) {
+      return res.status(404).json({ error: "Payment not found" });
+    }
+
+    let cashfreeOrderStatus = payment.gatewayOrderStatus || null;
+    let resolvedStatus = payment.status;
+
+    if (payment.gateway === "cashfree" && resolvedStatus !== "SUCCESS") {
+      try {
+        const response = await axios.get(`${CASHFREE_API_BASE}/pg/orders/${orderId}`, {
+          headers: getCashfreeHeaders(),
+        });
+
+        cashfreeOrderStatus = response.data.order_status || cashfreeOrderStatus;
+        const normalizedOrderStatus = normalizeCashfreeStatus(cashfreeOrderStatus);
+
+        if (normalizedOrderStatus !== "initiated" || resolvedStatus === "initiated") {
+          resolvedStatus = normalizedOrderStatus;
+        }
+
+        await Payment.findOneAndUpdate(
+          { orderId },
+          {
+            status: resolvedStatus,
+            gatewayOrderStatus: cashfreeOrderStatus,
+            updatedAt: Date.now(),
+          },
+        );
+      } catch (cashfreeError) {
+        console.error(
+          "Cashfree status sync error:",
+          cashfreeError.response?.data || cashfreeError.message,
+        );
+      }
+    }
+
+    res.json({
+      orderId: payment.orderId,
+      gateway: payment.gateway,
+      status: resolvedStatus,
+      gatewayOrderStatus: cashfreeOrderStatus,
+      cfPaymentId: payment.cfPaymentId || null,
+      updatedAt: payment.updatedAt,
+    });
+  } catch (err) {
+    console.error("Error fetching Cashfree payment status:", err);
+    res.status(500).json({ error: "Failed to fetch Cashfree payment status" });
   }
 });
 

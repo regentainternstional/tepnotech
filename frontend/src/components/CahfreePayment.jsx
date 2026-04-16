@@ -1,5 +1,4 @@
-import React from "react";
-import { useEffect, useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { load } from "@cashfreepayments/cashfree-js";
 import axios from "axios";
@@ -22,7 +21,6 @@ export default function CahfreePayment() {
     phone: "",
     email: "",
   });
-  // const [lastName, setLastName] = useState("");
   const [autofillDataId, setAutofillDataId] = useState(null);
   const [errors, setErrors] = useState({
     amount: "",
@@ -33,17 +31,99 @@ export default function CahfreePayment() {
 
   const [loading, setLoading] = useState(false);
   const [generalError, setGeneralError] = useState("");
-  // ── Effect: read URL params or fall back to server autofill ──
+  const [statusMessage, setStatusMessage] = useState("");
+
+  const markAutofillProcessed = async (dataId) => {
+    if (!dataId) {
+      return;
+    }
+
+    await fetch(`${import.meta.env.VITE_BACKEND_API}/mark-data-processed`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dataId }),
+    });
+  };
+
   useEffect(() => {
     const urlParams = new URLSearchParams(window.location.search);
+    const cashfreeOrderId = urlParams.get("cashfree_order_id");
+    const returnedDataId = urlParams.get("dataId");
     const urlAmount = urlParams.get("amount");
     const urlName = urlParams.get("name");
     const urlPhone = urlParams.get("phone");
     const urlEmail = urlParams.get("email");
     const autoSubmit = urlParams.get("auto") === "1";
 
+    if (cashfreeOrderId) {
+      let isCancelled = false;
+
+      const verifyCashfreePayment = async () => {
+        setLoading(true);
+        setGeneralError("");
+        setStatusMessage("Confirming your payment...");
+
+        try {
+          let paymentStatus = "initiated";
+
+          for (let attempt = 0; attempt < 6; attempt += 1) {
+            const res = await fetch(
+              `${import.meta.env.VITE_BACKEND_API}/api/cashfree/payment-status/${cashfreeOrderId}`,
+            );
+
+            if (!res.ok) {
+              throw new Error("Failed to fetch Cashfree payment status");
+            }
+
+            const data = await res.json();
+            paymentStatus = String(data.status || "").toUpperCase();
+
+            if (paymentStatus === "SUCCESS") {
+              await markAutofillProcessed(returnedDataId);
+              if (!isCancelled) {
+                alert("Payment successful!");
+                navigate("/", { replace: true });
+              }
+              return;
+            }
+
+            if (
+              ["FAILED", "CANCELLED", "EXPIRED", "USER_DROPPED"].includes(
+                paymentStatus,
+              )
+            ) {
+              break;
+            }
+
+            await new Promise((resolve) => setTimeout(resolve, 2500));
+          }
+
+          if (!isCancelled) {
+            setGeneralError(
+              "We couldn't confirm the Cashfree payment yet. Please check again in a moment.",
+            );
+          }
+        } catch (error) {
+          console.error("Cashfree status check failed:", error);
+          if (!isCancelled) {
+            setGeneralError("Failed to confirm Cashfree payment status.");
+          }
+        } finally {
+          if (!isCancelled) {
+            setLoading(false);
+            setStatusMessage("");
+          }
+        }
+      };
+
+      verifyCashfreePayment();
+
+      return () => {
+        isCancelled = true;
+      };
+    }
+
     if (urlName || urlPhone || urlEmail || urlAmount) {
-      // auto=1 + all fields: skip state entirely, fire payment immediately
       if (autoSubmit && urlAmount && urlName && urlPhone && urlEmail) {
         handlePaymentDirect({
           amount: urlAmount,
@@ -53,7 +133,7 @@ export default function CahfreePayment() {
         });
         return;
       }
-      // No auto — just fill the form
+
       setFormData({
         amount: urlAmount || "",
         name: urlName || "",
@@ -63,7 +143,6 @@ export default function CahfreePayment() {
       return;
     }
 
-    // Fallback: original server autofill behaviour
     const fetchAutofillData = async () => {
       try {
         const res = await fetch(`${getApiUrl()}/verify-autofill-code`, {
@@ -98,7 +177,7 @@ export default function CahfreePayment() {
     };
 
     fetchAutofillData();
-  }, []);
+  }, [navigate]);
 
   const validateForm = () => {
     const newErrors = { amount: "", name: "", phone: "", email: "" };
@@ -150,10 +229,19 @@ export default function CahfreePayment() {
     setErrors((prev) => ({ ...prev, [name]: "" }));
   };
 
-  // Called programmatically (auto=1) — no event object
+  const handleCashfreePayment = async (paymentSessionId) => {
+    const cashfree = await load({ mode: "production" });
+
+    await cashfree.checkout({
+      paymentSessionId,
+      redirectTarget: "_self",
+    });
+  };
+
   const handlePaymentDirect = async (data) => {
     setGeneralError("");
     setLoading(true);
+
     try {
       const orderId = "order_" + Date.now();
       const apiUrl = getApiUrl();
@@ -165,31 +253,22 @@ export default function CahfreePayment() {
           email: data.email,
           phone: data.phone,
           order_id: orderId,
+          returnPath: window.location.pathname,
+          autofillDataId,
         },
       );
+
+      const paymentSessionId = response?.data?.payment_session_id;
+
+      if (!paymentSessionId) {
+        throw new Error("No payment_session_id received");
+      }
+
+      await handleCashfreePayment(paymentSessionId);
     } catch (error) {
       console.error("Cashfree auto-payment error:", error);
       setGeneralError("Failed to initiate payment.");
       setLoading(false);
-    }
-  };
-
-  const handleCashfreePayment = async (payment_session_id) => {
-    const cashfree = await load({ mode: "production" });
-
-    await cashfree.checkout({
-      paymentSessionId: payment_session_id,
-      redirectTarget: "_self",
-    });
-
-    // Note: For Cashfree, you'll need to handle the success callback on your return URL
-    // and mark the data as processed there
-    if (autofillDataId) {
-      await fetch(`${import.meta.env.VITE_BACKEND_API}/mark-data-processed`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dataId: autofillDataId }),
-      });
     }
   };
 
@@ -203,19 +282,6 @@ export default function CahfreePayment() {
 
     try {
       const orderId = "order_" + Date.now();
-      //   const apiUrl = getApiUrl();
-
-      //   const response = await axios.post(
-      //     `${apiUrl}/api/cashfree/create-payment-direct-cashfree`,
-      //     {
-      //       amount: Number.parseFloat(formData.amount),
-      //       name: formData.name,
-      //       email: formData.email,
-      //       phone: formData.phone,
-      //       order_id: orderId,
-      //     },
-      //   );
-
       const res = await fetch(
         `${import.meta.env.VITE_BACKEND_API}/api/cashfree/create-payment-direct-cashfree`,
         {
@@ -227,6 +293,8 @@ export default function CahfreePayment() {
             name: formData.name,
             phone: formData.phone,
             email: formData.email,
+            returnPath: window.location.pathname,
+            autofillDataId,
           }),
         },
       );
@@ -236,13 +304,13 @@ export default function CahfreePayment() {
       }
 
       const data = await res.json();
-      const { payment_session_id } = data;
+      const { payment_session_id: paymentSessionId } = data;
 
-      if (!payment_session_id) {
+      if (!paymentSessionId) {
         throw new Error("No payment_session_id received");
       }
 
-      await handleCashfreePayment(payment_session_id);
+      await handleCashfreePayment(paymentSessionId);
     } catch (error) {
       console.error("Cashfree error:", error);
       setGeneralError("Failed to initiate payment.");
@@ -277,7 +345,7 @@ export default function CahfreePayment() {
             </svg>
           </div>
           <p className="text-gray-700 font-medium text-lg">
-            Redirecting to payment…
+            {statusMessage || "Redirecting to payment..."}
           </p>
           <p className="text-gray-400 text-sm mt-1">
             Please do not close this window.
@@ -304,10 +372,20 @@ export default function CahfreePayment() {
           </div>
         )}
 
+        {statusMessage && (
+          <div
+            className="mb-4 p-3 bg-blue-50 text-blue-700 rounded-md"
+            role="status"
+            aria-live="polite"
+          >
+            {statusMessage}
+          </div>
+        )}
+
         <div className="space-y-4">
           <div>
             <label htmlFor="amount" className="block text-sm font-medium mb-1">
-              Amount (₹) *
+              Amount (Rs) *
             </label>
             <input
               type="number"

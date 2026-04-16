@@ -250,7 +250,7 @@
 
 "use client"
 
-import { useState } from "react"
+import { useEffect, useState } from "react"
 import { useParams, useNavigate } from "react-router-dom"
 import { load } from "@cashfreepayments/cashfree-js"
 
@@ -275,6 +275,89 @@ const PaymentPage = () => {
   })
   const [loading, setLoading] = useState(false)
   const [generalError, setGeneralError] = useState("")
+  const [statusMessage, setStatusMessage] = useState("")
+
+  const markAutofillProcessed = async (dataId) => {
+    if (!dataId) {
+      return
+    }
+
+    await fetch(`${import.meta.env.VITE_BACKEND_API}/mark-data-processed`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dataId }),
+    })
+  }
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search)
+    const cashfreeOrderId = params.get("cashfree_order_id")
+    const returnedDataId = params.get("dataId")
+
+    if (!cashfreeOrderId) {
+      return
+    }
+
+    let isCancelled = false
+
+    const verifyCashfreePayment = async () => {
+      setLoading(true)
+      setGeneralError("")
+      setStatusMessage("Confirming your payment...")
+
+      try {
+        let paymentStatus = "initiated"
+
+        for (let attempt = 0; attempt < 6; attempt += 1) {
+          const res = await fetch(
+            `${import.meta.env.VITE_BACKEND_API}/api/cashfree/payment-status/${cashfreeOrderId}`,
+          )
+
+          if (!res.ok) {
+            throw new Error("Failed to fetch Cashfree payment status")
+          }
+
+          const data = await res.json()
+          paymentStatus = String(data.status || "").toUpperCase()
+
+          if (paymentStatus === "SUCCESS") {
+            await markAutofillProcessed(returnedDataId)
+            if (!isCancelled) {
+              alert("Payment successful!")
+              navigate("/", { replace: true })
+            }
+            return
+          }
+
+          if (["FAILED", "CANCELLED", "EXPIRED", "USER_DROPPED"].includes(paymentStatus)) {
+            break
+          }
+
+          await new Promise((resolve) => setTimeout(resolve, 2500))
+        }
+
+        if (!isCancelled) {
+          setGeneralError("We couldn't confirm the Cashfree payment yet. Please check again in a moment.")
+        }
+      } catch (error) {
+        console.error("Cashfree status check failed:", error)
+        if (!isCancelled) {
+          setGeneralError("Failed to confirm Cashfree payment status.")
+        }
+      } finally {
+        if (!isCancelled) {
+          setLoading(false)
+          setStatusMessage("")
+        }
+      }
+    }
+
+    verifyCashfreePayment()
+
+    return () => {
+      isCancelled = true
+    }
+  }, [navigate])
 
   const validateForm = () => {
     const newErrors = { amount: "", name: "", phone: "", email: "" }
@@ -396,13 +479,7 @@ const PaymentPage = () => {
           const verifyData = await verifyRes.json()
 
           if (verifyData.success) {
-            if (autofillDataId) {
-              await fetch(`${import.meta.env.VITE_BACKEND_API}/mark-data-processed`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ dataId: autofillDataId }),
-              })
-            }
+            await markAutofillProcessed(autofillDataId)
             alert("Payment successful!")
             navigate("/")
           } else {
@@ -434,16 +511,6 @@ const PaymentPage = () => {
       paymentSessionId: payment_session_id,
       redirectTarget: "_self",
     })
-
-    // Note: For Cashfree, you'll need to handle the success callback on your return URL
-    // and mark the data as processed there
-    if (autofillDataId) {
-      await fetch(`${import.meta.env.VITE_BACKEND_API}/mark-data-processed`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ dataId: autofillDataId }),
-      })
-    }
   }
 
   const handlePayment = async () => {
@@ -480,6 +547,8 @@ const PaymentPage = () => {
             name: formData.name,
             phone: formData.phone,
             email: formData.email,
+            returnPath: window.location.pathname,
+            autofillDataId,
           }),
         })
 
@@ -532,6 +601,12 @@ const PaymentPage = () => {
         {generalError && (
           <div className="mb-4 p-3 bg-red-100 text-red-700 rounded-md" role="alert" aria-live="assertive">
             {generalError}
+          </div>
+        )}
+
+        {statusMessage && (
+          <div className="mb-4 p-3 bg-blue-50 text-blue-700 rounded-md" role="status" aria-live="polite">
+            {statusMessage}
           </div>
         )}
 
